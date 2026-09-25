@@ -59,6 +59,15 @@ KEYWORDS = [
     ("/Platner/i"),
 ]
 
+# MINIMUM VIEW COUNT
+# Hides individual video results with fewer than this many views, EXCEPT on your
+# subscriptions feed (youtube.com/feed/subscriptions) - videos from channels you're
+# subscribed to are never hidden by this rule, no matter how few views they have.
+# Only reliable up to 999: YouTube abbreviates counts ("1.2K views") starting at
+# 1,000, so exact counts above that can't be distinguished from the displayed text.
+# Set to 0 (or None) to disable this rule entirely.
+MIN_VIEWS = 500
+
 # Generator — no need to edit below this line
 
 import os
@@ -121,6 +130,21 @@ CHANNEL_PAGE_HEADERS = [
     "ytd-page-header-renderer",
 ]
 
+# Renderer types that display an individual video's view count in a
+# "#metadata-line" element (e.g. "1.2K views • 3 days ago"). Deliberately
+# excludes playlist/channel/radio/shelf renderers (no per-video view count),
+# and newer surfaces (yt-lockup-view-model, Shorts renderers, end-card/watch-card
+# renderers) whose view-count markup isn't confirmed - add them here once
+# verified with uBO's element picker/logger if YouTube migrates more surfaces
+# to them and the classic renderers below stop appearing.
+VIEW_COUNT_RENDERERS = [
+    "ytd-rich-item-renderer",
+    "ytd-video-renderer",
+    "ytd-compact-video-renderer",
+    "ytd-grid-video-renderer",
+    "ytd-playlist-video-renderer",
+]
+
 
 def cosmetic(domain, renderers, selector):
     # Each renderer on its own line — uBlock Origin does not support comma-separated
@@ -140,6 +164,33 @@ def normalize_channel(entry):
         vals = list(entry) + [None] * (3 - len(entry))
         return {"id": vals[0], "handle": vals[1], "pattern": vals[2]}
     raise ValueError(f"Invalid CHANNEL_IDS entry: {entry!r}")
+
+
+def less_than_regex(n):
+    """Return a regex source (no delimiters) matching the plain decimal digit
+    string of any integer in [0, n-1], with no leading zeros (other than the
+    number 0 itself). n must be between 1 and 1000 inclusive - this mirrors
+    YouTube's own formatting, which only shows exact digit counts below 1,000."""
+    if not (1 <= n <= 1000):
+        raise ValueError("less_than_regex only supports n between 1 and 1000")
+    m_digits = "999" if n == 1000 else str(n - 1)
+    length = len(m_digits)
+    alts = []
+    # Every number shorter than the target length is automatically included.
+    for l in range(1, length):
+        alts.append("[0-9]" if l == 1 else "[1-9]" + "[0-9]" * (l - 1))
+    # Digit-by-digit alternation for numbers of the same length, up to m_digits.
+    prefix = ""
+    for i, ch in enumerate(m_digits):
+        d = int(ch)
+        low = 1 if (i == 0 and length > 1) else 0
+        if i < length - 1:
+            if d > low:
+                alts.append(f"{prefix}[{low}-{d - 1}]" + "[0-9]" * (length - i - 1))
+            prefix += ch
+        else:
+            alts.append(f"{prefix}{d}" if d == low else f"{prefix}[{low}-{d}]")
+    return "(?:" + "|".join(alts) + ")"
 
 
 def main():
@@ -268,6 +319,28 @@ def main():
         ln(cosmetic("music.youtube.com", YTM_RENDERERS, f":has(yt-formatted-string:has-text({pattern}))"))
         ln()
 
+    # --- Minimum view count (excludes the subscriptions feed) ---
+    min_views = MIN_VIEWS
+    if min_views:
+        if min_views > 1000:
+            print(f"Warning: MIN_VIEWS={min_views} exceeds 999; YouTube abbreviates counts "
+                  f"at 1,000 so this can only reliably match videos with under 1,000 views. Capping at 1000.",
+                  file=sys.stderr)
+            min_views = 1000
+
+        view_regex = (
+            f"/(?<![0-9,])(?:No views|{less_than_regex(min_views)} views?)\\b/i"
+        )
+
+        ln(f"! MINIMUM VIEW COUNT (< {min_views} views, excludes your subscriptions feed)")
+        ln()
+        for renderer in VIEW_COUNT_RENDERERS:
+            ln(
+                f"www.youtube.com##:matches-path(/^\\/(?!feed\\/subscriptions)/) "
+                f"{renderer}:has(#metadata-line:has-text({view_regex}))"
+            )
+        ln()
+
     # Append static filters if the file exists
     if os.path.exists("static.txt"):
         ln("! ------------------------------------------")
@@ -297,6 +370,8 @@ def main():
     print(f"Channels: {len(unique_channels)} (rule count per channel varies with id/handle/pattern fields present)")
     print(f"Videos:   {len(unique_videos)} x 8 (YT/YTM cosmetic + watch/shorts/embed/youtu.be network, x2 domains)")
     print(f"Keywords: {len(unique_keywords)} x 8 (Various Title/Channel combinations)")
+    if MIN_VIEWS:
+        print(f"Min views: < {min(MIN_VIEWS, 1000)} ({len(VIEW_COUNT_RENDERERS)} renderer types, subscriptions feed excluded)")
 
 if __name__ == "__main__":
     main()
